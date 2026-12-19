@@ -21,6 +21,7 @@ import books
 import cashflow
 import settings
 import report_form
+import auth
 
 BASE = os.environ.get("LEDGER_BASE", "/srv/ledger")
 cashflow.bind(sys.modules[__name__])
@@ -1950,6 +1951,9 @@ def api_export_all():
 
 # 先建立账套注册表（含旧单账套迁移），再加载依赖当前账套解析的 Agent 层
 _start_books = books.bootstrap()
+
+# 双通道鉴权：全局 before_request 拦截，Agent 用 API Token 非交互接入，端点契约不变
+auth.install(app)
 
 # Agent 接入层：独立 Blueprint，不改动上方账务计算与报表取数
 import agent

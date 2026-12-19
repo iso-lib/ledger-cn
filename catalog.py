@@ -13,8 +13,9 @@ import sys
 import books
 import cashflow
 import settings
+import auth
 
-SCHEMA_VERSION = "1.2"
+SCHEMA_VERSION = "1.3"
 
 # ---------------------------------------------------------------- 通用约定
 RANGE_PARAMS = {
@@ -40,9 +41,15 @@ CONVENTIONS = {
     "envelope_ok": "成功响应含 ok=true；业务数据在 data 字段或按接口约定直接铺在顶层（见各端点 returns）",
     "envelope_error": "主程序错误为 {ok:false, error:'中文说明'}，无稳定错误码，HTTP 状态为 400/404/409；"
                       "Agent 层错误另带 code 字段（见 error_codes）",
-    "auth": "当前无登录鉴权与 API Token；任何能访问 8080 端口者均可读写全部账套。"
-            "actor 由请求报文自称，缺省「管理员」，故 G09 职责分离不真正生效；"
-            "写入类操作建议显式传 actor",
+    "auth": "双通道鉴权，默认开启（LEDGER_AUTH_REQUIRED=false 可整体关闭）："
+            "① 浏览器人工：POST /api/auth/login {username,password} 取得 HttpOnly 签名 cookie "
+            "ledger_session（HMAC-SHA256，默认 12 小时），POST /api/auth/logout 退出；"
+            "② AI Agent 非交互：请求头 Authorization: Bearer <token> 或 X-API-Key: <token>，"
+            "不需要 cookie、不需要登录交互、不需要改任何 payload 字段。"
+            "端点路径/方法/请求体/响应体与鉴权前完全兼容，仅新增请求头要求。"
+            "凭证与权限边界见 auth 段；鉴权失败码 AUTH_REQUIRED / AUTH_INVALID / FORBIDDEN 见 error_codes。"
+            "鉴权主体名会注入审计链与 maker/reviewer，使 G09 职责分离具备真实证据力"
+            "（报文里的 actor/maker/reviewer 字段仍兼容，但有凭证时以凭证主体为准）",
     "book_selection": "账套解析优先级：X-Book-Id 请求头 > ?book= 查询参数 > ledger_book cookie > default。"
                       "显式指定的账套不存在时抛 BOOK_NOT_FOUND，不静默回退到 default",
     "amount_unit": "对外金额单位为元，字符串形式的保留两位小数；系统内部一律以「分」整数存储与计算",
@@ -85,7 +92,13 @@ R = RANGE_PARAMS
 ENDPOINTS = [
     _ep("/api/agent/data-catalog", "契约", "本取数契约（机器可读接口清单、口径与 runtime 快照）",
         {"data": "本契约对象；含 schema_version / conventions / reporting_policy / endpoints / "
-                 "error_codes / export / write_workflow / runtime"}),
+                 "error_codes / auth（凭证配置·权限边界·失败提示） / export / write_workflow / runtime"}),
+    _ep("/api/auth/status", "契约", "鉴权状态自检（公开端点；返回是否需要鉴权、当前主体与 scope）",
+        {"data.auth_required": "bool，鉴权是否启用", "data.authenticated": "bool",
+         "data.name": "主体名", "data.role": "admin / agent", "data.scopes": "当前凭证的 scope 列表",
+         "data.principal_type": "user / token", "data.session_hours": "会话时长",
+         "data.hint": "Agent 请求头用法提示"},
+        meta="无需鉴权；Agent 可用它确认 Token 是否生效及权限范围"),
     _ep("/api/agent/schema", "契约", "提交凭证用的契约（科目白名单、闸门、现金流项目、payload 字段）",
         {"data.accounts": "科目白名单 list，含 code/name/category/root/normal_balance/statement/"
                           "cash_flow_role/parent_code/is_leaf",
@@ -221,9 +234,17 @@ ERROR_CODES = {
         "G05": "期间锁", "G06": "与原件对账", "G07": "证据存在", "G08": "幂等键",
         "G09": "职责分离", "G10": "现金流标注",
     },
-    "other_codes": ["BOOK_NOT_FOUND", "G08_IDEMPOTENCY_CONFLICT", "G09_SEGREGATION_OF_DUTIES"],
+    "other_codes": ["BOOK_NOT_FOUND", "G08_IDEMPOTENCY_CONFLICT", "G09_SEGREGATION_OF_DUTIES",
+                    "AUTH_REQUIRED", "AUTH_INVALID", "FORBIDDEN"],
+    "auth_codes": {
+        "AUTH_REQUIRED": "HTTP 401；未登录/会话过期且未提供凭证。error 中给出登录入口与 "
+                         "Authorization: Bearer / X-API-Key 用法提示",
+        "AUTH_INVALID": "HTTP 401；用户名或密码错误、API Token 不正确或已撤销、签名 cookie 失效",
+        "FORBIDDEN": "HTTP 403；凭证有效但 scope 不足。响应另带 required_scope / principal / role / scopes",
+    },
     "note": "主程序 err() 只返回中文 error 文本、无稳定 code；Agent 层校验失败会带 code 与 checks 明细。"
-            "统一错误码尚未实施。",
+            "鉴权失败统一返回 {ok:false, error:'中文说明', code:'AUTH_*|FORBIDDEN'}，"
+            "FORBIDDEN 另带 required_scope、principal、role、scopes 便于 Agent 自检权限边界。",
 }
 
 EXPORT_KINDS_FALLBACK = {
@@ -238,7 +259,13 @@ WRITE_WORKFLOW = {
     "policy": "全量人工复核（policy.full_human_review 默认开启）：AI 只提议，永不直接写账；"
               "每张草稿必须经人批准才过账。关闭后 /api/agent/proposals/<id>/auto-post 可用（见 policy_switches）",
     "contract_endpoint": "/api/agent/schema",
+    "auth": "Agent 侧全程非交互：只需在请求头带 Authorization: Bearer <token> 或 X-API-Key: <token>；"
+            "该 Token 默认仅 read+propose，可提交草稿但不能批准/驳回/过账、不能改账改配置。"
+            "批准等人工动作必须由浏览器登录的管理员完成（admin scope），与 policy.full_human_review 一致。"
+            "鉴权主体名写入审计链，G09 职责分离由真实身份生效；凭证配置见 auth 段。",
     "steps": [
+        "（鉴权）所有请求带 Authorization: Bearer <token> 或 X-API-Key: <token>；"
+        "GET /api/auth/status 可自检 Token 与 scope",
         "GET /api/agent/schema 取科目白名单、闸门与 payload 契约",
         "POST /api/agent/attachments 上传原件（可选，返回 SHA-256）",
         "POST /api/agent/validate 试校验（G01-G10，不落库）",
@@ -287,6 +314,59 @@ POLICY_SWITCHES = dict(
 )
 
 
+# ---------------------------------------------------------------- 鉴权契约
+AUTH_CONTRACT = dict(
+    enabled_default=True,
+    disable="LEDGER_AUTH_REQUIRED=false 可整体关闭（不推荐生产使用）；关闭后行为与鉴权前完全一致",
+    channels=dict(
+        browser="POST /api/auth/login {username,password} → HttpOnly 签名 cookie ledger_session"
+                "（HMAC-SHA256，默认 12 小时）；POST /api/auth/logout 退出；未登录访问 / 返回登录页",
+        agent="Authorization: Bearer <token> 或 X-API-Key: <token>；无 cookie、无交互登录、"
+              "无需修改 payload。Token 优先于 cookie 解析，便于同时携带时明确主体",
+    ),
+    credential_config=dict(
+        file="LEDGER_BASE/auth.json：只存 PBKDF2-SHA256 密码哈希、Token 的 SHA-256 哈希与"
+             "session_secret，不存任何明文；权限 0600",
+        env=dict(LEDGER_ADMIN_PASSWORD="声明式设置/更新 admin 密码（重启幂等）",
+                 LEDGER_API_TOKENS="name:token[,name2:token2]，声明式 Token 列表（重启幂等）",
+                 LEDGER_AGENT_SCOPES="声明式 Token 的默认 scope，逗号分隔，缺省 read,propose",
+                 LEDGER_SESSION_HOURS="会话时长小时数，缺省 12",
+                 LEDGER_COOKIE_SECURE="true 时 cookie 加 Secure（HTTPS 环境）"),
+        cli="python3 authctl.py status | set-password <name> <pw> | "
+            "add-token <name> [--scopes read,propose] | revoke-token <name>；"
+            "Token 明文只在生成时打印一次",
+        first_run="首次启动且无任何凭证时，自动生成随机初始管理员密码写入 "
+                  "LEDGER_BASE/auth_initial.txt（0600）并在启动日志提示，避免系统锁死",
+    ),
+    scopes=dict(
+        read="GET/HEAD 全部只读端点与导出；浏览器管理员与 Agent Token 均具备",
+        propose="Agent 提议链路的写：/api/agent/validate、/api/agent/attachments(POST)、"
+                "/api/agent/proposals(POST)、/api/cashflow/suggest",
+        write="凭证 CRUD、期初/科目维护、现金流标注、期间结账/反结账、账套与配置变更等写操作；"
+              "浏览器管理员默认具备",
+        admin="人工复核与处置动作：/api/agent/proposals/<id>/approve、/reject、/auto-post；"
+              "浏览器管理员默认具备，Agent Token 默认不具备",
+    ),
+    boundaries=[
+        "默认 Agent Token = read + propose：可取数、取契约、校验、传原件、提交草稿，"
+        "但不能批准/驳回/过账、不能改账、不能结账、不能改配置与合规红线、不能删除账套",
+        "人工复核（approve/reject）只能由浏览器登录的管理员完成，与 policy.full_human_review 一致",
+        "鉴权主体名注入审计哈希链与 maker/reviewer，G09 职责分离由真实身份生效；"
+        "报文里 actor/maker/reviewer 字段仍兼容，有凭证时以凭证主体为准",
+        "权限边界可用 LEDGER_AGENT_SCOPES 或 authctl.py add-token --scopes 调整；"
+        "给 Token 加 write/admin 会实质放大 Agent 权限，请谨慎",
+    ],
+    failures=dict(
+        AUTH_REQUIRED="HTTP 401，未登录/会话过期且未提供凭证；error 内含登录入口与 Bearer/X-API-Key 用法",
+        AUTH_INVALID="HTTP 401，用户名或密码错误、Token 无效或已撤销、签名 cookie 失效",
+        FORBIDDEN="HTTP 403，凭证有效但 scope 不足；响应带 required_scope/principal/role/scopes",
+        envelope="{ok:false, error:'中文说明', code:'...'}；页面入口未登录返回登录页 HTML",
+    ),
+    compatibility="所有既有 API 的路径、方法、请求体、响应体、错误码与 catalog 端点清单保持兼容；"
+                  "Agent 唯一新增要求是请求头凭证。/api/auth/status 为新增的公开自检端点。",
+)
+
+
 # ---------------------------------------------------------------- 构建
 def _export_kinds():
     """优先读取运行中主模块的真实清单，避免契约漂移；取不到时用静态回退。"""
@@ -301,7 +381,10 @@ def _runtime(gates, kinds):
     m = sys.modules.get("__main__")
     fmts = getattr(m, "EXPORT_FORMATS", None) if m else None
     mk = getattr(m, "MACHINE_KINDS", None) if m else None
+    p = auth.principal() or {}
     out = dict(current_book=bid, book_count=len(books.list_books()),
+               auth=dict(required=auth.enabled(), principal=p.get("name"),
+                         principal_type=p.get("type"), scopes=sorted(p.get("scopes", []))),
                books=[dict(id=b.get("id"), name=b.get("name")) for b in books.list_books()],
                settings_count=len(settings.DEFS),
                cashflow_item_count=len(cashflow.BY_CODE),
@@ -331,6 +414,7 @@ def build(gates=None):
         reporting_policy=copy.deepcopy(REPORTING_POLICY),
         endpoints=copy.deepcopy(ENDPOINTS),
         error_codes=copy.deepcopy(ERROR_CODES),
+        auth=copy.deepcopy(AUTH_CONTRACT),
         policy_switches=copy.deepcopy(POLICY_SWITCHES),
         export=dict(
             endpoint="/api/export/<kind>", bundle="/api/export/all",

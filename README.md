@@ -8,11 +8,82 @@
 
 ## ⚠️ 先看这一条：安全边界
 
-**当前版本没有登录鉴权，也没有 API Token。** 任何能访问服务端口的人都能读写全部账套、改配置、结账与导出。
+已内置**双通道登录鉴权**（浏览器 Session + AI Agent API Token，默认开启）。仍请注意：
 
-- 只建议在**内网 / 本机 / 反向代理加认证之后**使用，切勿直接把 `0.0.0.0:8080` 暴露到公网；
-- `actor`（制单人、复核人）由请求报文自称，因此 G09「职责分离」目前只是流程约束，不具备真实身份证据力；
-- 生产使用前请自行加一层认证（反向代理 Basic Auth / OAuth / VPN），或等待后续鉴权版本。
+- 服务端口可达即意味着任何人都能尝试登录；生产环境建议绑定 `127.0.0.1` + HTTPS 反向代理，或至少置于内网 / VPN 之后；
+- 暂无 2FA / OAuth / 细粒度用户管理，管理员账号权限覆盖全部账套；请为 `admin` 设置强密码并定期轮换 API Token；
+- `LEDGER_AUTH_REQUIRED=false` 可整体关闭鉴权（行为与旧版一致），仅限本地调试，**不要在生产使用**；
+- `auth.json` 与 `auth_initial.txt` 含凭证哈希 / 初始密码，已被 `.gitignore` 排除，切勿提交到仓库。
+
+---
+
+## 登录鉴权与权限边界
+
+### 两条通道（互不影响）
+
+| 通道 | 适用对象 | 用法 |
+|---|---|---|
+| **浏览器 Session（人工）** | 会计、复核人、管理员 | `POST /api/auth/login` 传 `{username, password}` → 返回 HttpOnly 签名 cookie `ledger_session`（HMAC-SHA256，默认 12 小时）；未登录访问 `/` 直接得到登录页；`POST /api/auth/logout` 退出 |
+| **API Token（AI Agent 非交互）** | 服务端 / 命令行 Agent | 请求头 `Authorization: Bearer <token>` 或 `X-API-Key: <token>`。**不需要 cookie、不需要交互登录、不需要改任何 payload 字段** |
+
+Token 优先于 cookie 解析，便于同时携带时明确主体；超时与签名失效按 `AUTH_REQUIRED` / `AUTH_INVALID` 处理。
+
+### 凭证配置
+
+所有凭证存放在 `LEDGER_BASE/auth.json`，**只存 PBKDF2-SHA256 密码哈希、Token 的 SHA-256 哈希与 session_secret，不存明文**（权限 0600）。三种配置方式：
+
+1. **首次启动自动生成**：若 `auth.json` 中没有任何用户与 Token，系统会生成随机初始管理员密码写入 `LEDGER_BASE/auth_initial.txt`（0600）并在启动日志提示，避免系统锁死。登录后请用 `authctl.py` 改密并删除该文件。
+2. **环境变量（声明式、重启幂等）**：
+   ```bash
+   export LEDGER_ADMIN_PASSWORD='强密码'
+   export LEDGER_API_TOKENS='agent-01:随机串A,agent-02:随机串B'
+   export LEDGER_AGENT_SCOPES='read,propose'   # 可选，Token 默认 scope
+   export LEDGER_SESSION_HOURS=12             # 可选
+   export LEDGER_COOKIE_SECURE=true           # HTTPS 环境建议开启
+   ```
+3. **命令行工具**（推荐用于生产）：
+   ```bash
+   python3 authctl.py status
+   python3 authctl.py set-password admin '新密码'
+   python3 authctl.py add-token agent-01 --scopes read,propose
+   python3 authctl.py add-token agent-rw --scopes read,propose,write
+   python3 authctl.py revoke-token agent-01
+   ```
+   Token 明文**只在创建时打印一次**；`status` 只列名称与 scope，不显示明文。
+
+`GET /api/auth/status` 是公开自检端点，返回 `auth_required / authenticated / name / role / scopes / principal_type`，Agent 可用它确认 Token 是否生效及权限范围。
+
+### 权限边界
+
+以 4 种 scope 表达，端点要求由 `auth.required_scope()` 统一判定：
+
+| Scope | 允许范围 | 默认归属 |
+|---|---|---|
+| `read` | 所有 GET/HEAD 只读端点与全部导出（含 `/api/agent/data-catalog`、`/api/agent/schema`） | 管理员 + 所有 Token |
+| `propose` | `/api/agent/validate`、`POST /api/agent/attachments`、`POST /api/agent/proposals`、`POST /api/cashflow/suggest` | Agent Token 默认 |
+| `write` | 凭证 CRUD、科目/期初维护、现金流标注、期间结账/反结账、账套与配置变更等写操作 | 管理员默认 |
+| `admin` | 人工复核与处置：`/api/agent/proposals/<id>/approve`、`/reject`、`/auto-post` | 管理员默认 |
+
+**默认 Agent Token = `read + propose`**：可取数、取契约、试校验、传原件、提交草稿，但**不能批准/驳回/过账、不能改账、不能结账、不能改配置与合规红线、不能删除账套**。批准等人工动作必须由浏览器登录的管理员完成，与 `policy.full_human_review` 一致。
+
+鉴权主体名会注入审计哈希链与 `maker` / `reviewer`，使 G09「职责分离」由真实身份生效：报文里的 `actor` / `maker` / `reviewer` 字段仍然兼容，但有凭证时**以凭证主体为准**。可用 `LEDGER_AGENT_SCOPES` 或 `authctl.py add-token --scopes` 调整边界；给 Token 加 `write` / `admin` 会实质放大 Agent 权限，请谨慎。
+
+### 鉴权失败提示
+
+统一响应 `{ok:false, error:"中文说明", code:"..."}`，错误文案自带处置指引；页面入口未登录返回登录页 HTML：
+
+| code | HTTP | 触发条件 | 提示要点 |
+|---|---|---|---|
+| `AUTH_REQUIRED` | 401 | 未登录 / 会话过期且未提供凭证 | 给出浏览器登录入口与 `Authorization: Bearer` / `X-API-Key` 用法 |
+| `AUTH_INVALID` | 401 | 用户名或密码错误、Token 无效或已撤销、签名 cookie 失效 | "凭证无效"，登录页同步显示 |
+| `FORBIDDEN` | 403 | 凭证有效但 scope 不足 | 响应另带 `required_scope` / `principal` / `role` / `scopes`，便于 Agent 自检 |
+
+### 对 AI Agent 的兼容性保证
+
+- **所有既有 API 的路径、方法、请求体、响应体与错误码不变**，既有 catalog 端点条目不变；唯一新增要求是请求头凭证；
+- 新增的 `/api/auth/status` 为公开自检端点，不改动任何取数口径；
+- 契约 `GET /api/agent/data-catalog` 新增顶层 `auth` 段（凭证配置、scope 边界、失败提示、兼容说明）与 `runtime.auth` 快照，`error_codes` 增加上述三个码，`schema_version` 升至 1.3；
+- 关闭鉴权时（`LEDGER_AUTH_REQUIRED=false`）行为与旧版逐字节一致，可作为回滚开关。
 
 ---
 
@@ -27,7 +98,7 @@
 - 6 条「合规红线」默认全开，且是**真实接线到业务代码的开关**（不是展示用的摆设）：借贷平衡强制、已过账禁改删、只统计已过账、全量人工复核、确定性闸门、审计链 append-only。
 
 ### 2. AI Agent 接入层（`/api/agent`）
-- **机器可读取数契约**：`GET /api/agent/data-catalog` 一次性给出 27 个只读端点、字段字典、区间参数规则、报表口径、错误码、导出形态与运行时快照；Agent 不必读源码就能取数。
+- **机器可读取数契约**：`GET /api/agent/data-catalog` 一次性给出 28 个只读端点、字段字典、区间参数规则、报表口径、错误码、导出形态与运行时快照；Agent 不必读源码就能取数。
 - **提交契约**：`GET /api/agent/schema` 返回科目白名单、闸门定义、现金流项目与 payload 字段。
 - **确定性闸门 G01–G10**：结构与日期、金额合法性、科目白名单、借贷平衡、期间锁、与原件对账、附件 SHA-256 证据存在、幂等键、职责分离、现金流标注（G10）。闸门是代码级校验，不依赖模型自觉。
 - **幂等键**绑定真实业务事件（如发票号），同键同内容重放返回首次结果，同键异内容冲突，避免网络重试造成重复入账。
@@ -77,9 +148,13 @@ settings.py     配置中心：37 项定义、生效优先级、变更审计（/
 cashflow.py     会小企 03 表：22 行 / 16 项目、建议、未标注、归集与勾稽
 catalog.py      纯描述层：data-catalog 契约（端点/字段/口径/错误码/运行时快照）
 report_form.py  法定表式 Excel 版式（会小企 01/02/03 表、科目余额表、三栏式账簿）
+auth.py         双通道鉴权：签名 Session、API Token、全局 before_request、权限边界、登录页
+authctl.py      凭证管理 CLI（status / set-password / add-token / revoke-token）
 index.html      中文单页前端
 accounts.csv    《小企业会计准则》66 个一级科目初始表
 deploy/         OpenRC 服务脚本与配置示例
+docs/screenshots/  README 运行截图
+tests/verify_auth.py 登录与 Agent 接入的自动化验证脚本
 ```
 
 **关键设计约定**
@@ -88,6 +163,7 @@ deploy/         OpenRC 服务脚本与配置示例
 - 上级科目金额已包含下级明细汇总；科目余额表合计仅按一级科目求和，避免重复计入。
 - 审计链：`hash = SHA256(prev_hash + 规范化本条内容)`，append-only，可经 `/api/agent/audit/verify` 逐条重算校验。
 - 所有导出复用账务计算与报表引擎函数，**不另立取数口径**。
+- 鉴权用 app 级 `before_request` 统一拦截，业务代码零侵入；`auth.actor()` 把凭证主体名注入审计链与制单/复核人，关闭鉴权时回退到报文自带名字。
 
 ---
 
@@ -110,10 +186,10 @@ mkdir -p "$LEDGER_BASE"
 cp accounts.csv index.html "$LEDGER_BASE/"   # 服务运行时从数据目录读取这两份文件
 
 python3 app.py
-# 浏览器打开 http://127.0.0.1:8080/
+# 浏览器打开 http://127.0.0.1:8080/ → 进入登录页
 ```
 
-首次启动会自动：建立账套注册表（含旧单账套迁移）→ 初始化 `default` 账套 → 从 `accounts.csv` 导入 66 个科目 → 建表。数据库、附件、配置、审计链全部生成在 `LEDGER_BASE` 下。
+首次启动会自动：建立账套注册表（含旧单账套迁移）→ 初始化 `default` 账套 → 从 `accounts.csv` 导入 66 个科目 → 建表 → **生成初始管理员密码**（`LEDGER_BASE/auth_initial.txt`，并打印启动日志）。用 `admin` + 该密码登录，随后 `python3 authctl.py set-password admin '新密码'` 改密并删除初始密码文件。数据库、附件、配置、凭证与审计链全部生成在 `LEDGER_BASE` 下。
 
 ### 方式 B：Alpine Linux（apk + OpenRC）
 
@@ -121,7 +197,7 @@ python3 app.py
 apk add python3 py3-flask py3-cheroot py3-werkzeug py3-jinja2 sqlite-libs
 mkdir -p /srv/ledger
 # 把 app.py agent.py books.py settings.py cashflow.py catalog.py report_form.py
-# index.html accounts.csv 复制到 /srv/ledger/
+# auth.py authctl.py index.html accounts.csv 复制到 /srv/ledger/
 cp deploy/ledger /etc/init.d/ledger
 cp deploy/ledger.conf /etc/conf.d/ledger
 chmod +x /etc/init.d/ledger
@@ -135,19 +211,28 @@ rc-service ledger start
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|
-| `LEDGER_BASE` | `/srv/ledger` | 数据根目录（库、附件、配置、审计链、账套注册表） |
+| `LEDGER_BASE` | `/srv/ledger` | 数据根目录（库、附件、配置、凭证、审计链、账套注册表） |
 | `LEDGER_HOST` | `0.0.0.0` | 监听地址 |
 | `LEDGER_PORT` | `8080` | 监听端口 |
+| `LEDGER_AUTH_REQUIRED` | `true` | 设为 `false` 整体关闭鉴权（仅限本地调试） |
+| `LEDGER_ADMIN_PASSWORD` | — | 声明式设置/更新 `admin` 密码 |
+| `LEDGER_API_TOKENS` | — | 声明式 Token 列表 `name:token[,name2:token2]` |
+| `LEDGER_AGENT_SCOPES` | `read,propose` | 声明式 Token 的默认 scope |
+| `LEDGER_SESSION_HOURS` | `12` | 登录会话时长（小时） |
+| `LEDGER_COOKIE_SECURE` | `false` | HTTPS 环境设为 `true`，cookie 加 Secure |
+
+鉴权相关环境变量的完整说明见「登录鉴权与权限边界」章节。
 
 ---
 
 ## 配置
 
-界面「设置」页 or API：
+界面「设置」页 or API（鉴权开启后 curl 需带凭证；下例用 Agent Token，浏览器可改用登录后 cookie）：
 
 ```bash
-curl http://127.0.0.1:8080/api/settings          # 当前生效配置（含 value / source / label / risk）
-curl http://127.0.0.1:8080/api/settings/schema   # 定义 schema（分组、类型、选项、风险级别）
+TOKEN='你的 API Token'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/settings          # 当前生效配置
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/api/settings/schema   # 定义 schema
 ```
 
 **6 条合规红线**（`policy.*`，全局级，默认 `true`，关闭会真实降低合规强度、需二次确认并写审计链）：
@@ -169,36 +254,43 @@ curl http://127.0.0.1:8080/api/settings/schema   # 定义 schema（分组、类�
 
 推荐流程（契约 → 取数 → 校验 → 提交 → 人工复核）：
 
+**唯一新增要求：请求头带 API Token**（`X-API-Key` 亦可），无需登录交互、无需 cookie、无需改 payload：
+
 ```bash
 BASE=http://127.0.0.1:8080
+TOKEN='你的 API Token'
+AH="Authorization: Bearer $TOKEN"
 
-# 1) 先拿契约：端点清单、字段字典、区间规则、报表口径、错误码
-curl "$BASE/api/agent/data-catalog"
+# 0) 自检 Token 与权限范围（公开端点，也可不带凭证）
+curl -H "$AH" "$BASE/api/auth/status"
+
+# 1) 先拿契约：端点清单、字段字典、区间规则、报表口径、错误码、auth 段
+curl -H "$AH" "$BASE/api/agent/data-catalog"
 
 # 2) 拿提交契约：科目白名单、闸门、现金流项目、payload 字段
-curl "$BASE/api/agent/schema"
+curl -H "$AH" "$BASE/api/agent/schema"
 
 # 3) 取数：区间参数 from/to 必须同时显式传，否则退化为「年初至结束月」
-curl "$BASE/api/reports/trial-balance?from=2025-01&to=2025-12"
-curl "$BASE/api/export/income-statement?format=json&from=2025-01&to=2025-12"
+curl -H "$AH" "$BASE/api/reports/trial-balance?from=2025-01&to=2025-12"
+curl -H "$AH" "$BASE/api/export/income-statement?format=json&from=2025-01&to=2025-12"
 
 # 4) 上传原件（可选，返回 SHA-256），再试校验（G01-G10，不落库）
-curl -X POST "$BASE/api/agent/attachments" -F 'file=@invoice.pdf'
-curl -X POST "$BASE/api/agent/validate" -H 'Content-Type: application/json' -d @payload.json
+curl -X POST -H "$AH" "$BASE/api/agent/attachments" -F 'file=@invoice.pdf'
+curl -X POST -H "$AH" "$BASE/api/agent/validate" -H 'Content-Type: application/json' -d @payload.json
 
 # 5) 提交提议（只生成 draft 凭证）
-curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d @payload.json
+curl -X POST -H "$AH" "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d @payload.json
 
-# 6) 人在复核台批准 / 驳回，之后才过账
+# 6) 人在浏览器登录后的复核台批准 / 驳回，之后才过账（Token 无 admin scope，不能代劳）
 ```
 
-`payload.json` 关键字段：`idempotency_key`、`vdate`、`voucher_no`、`entries[]`（`account` / `summary` / `debit` / `credit`，元字符串两位小数）、`source_total`（可选，与原件对账）、`attachment_sha256[]`（可选）、`cashflow_item`（含现金分录时）、`actor`。字段以 `/api/agent/schema` 实际返回为准。
+`payload.json` 关键字段：`idempotency_key`、`vdate`、`voucher_no`、`entries[]`（`account_code` / `summary` / `debit` / `credit`，元字符串两位小数）、`source_total`（可选，与原件对账）、`attachment_sha256[]`（可选）、`cashflow_item`（含现金分录时）、`actor`。字段以 `/api/agent/schema` 实际返回为准；**鉴权开启时 `actor` / `maker` / `reviewer` 以凭证主体为准**，报文里的值作为无凭证时的回退。
 
 **区间取数规则**：`to` = `?to` 或 `?period` 或当前月；`from` = `?from` 或 `to` 所在年份的 1 月；`period` 仅影响时点/期末字段。响应回带 `from_period / to_period`，Agent 应以返回值复核实际区间。
 
 **账套选择**：`X-Book-Id` 头 > `?book=` > cookie > `default`；显式指定的账套不存在时报 `BOOK_NOT_FOUND`，**不静默回退**。
 
-**错误约定**：主程序 `{ok:false, error:"中文说明"}`，HTTP 400/404/409；Agent 层额外带 `code`（见 catalog 的 `error_codes`）。
+**错误约定**：主程序 `{ok:false, error:"中文说明"}`，HTTP 400/404/409；Agent 层额外带 `code`（见 catalog 的 `error_codes`）。鉴权失败为 401 `AUTH_REQUIRED` / `AUTH_INVALID` 与 403 `FORBIDDEN`（带 `required_scope` 等自检字段），详见「鉴权失败提示」。
 
 > 当前未设置 CORS 响应头，浏览器跨源调用会被拦截；服务端 / 命令行 Agent 不受影响。
 
@@ -208,7 +300,8 @@ curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d 
 
 | 组 | 主要端点 |
 |---|---|
-| 契约 | `GET /api/agent/data-catalog`、`GET /api/agent/schema` |
+| 鉴权 | `GET /api/auth/status`（公开自检）、`POST /api/auth/login`、`POST /api/auth/logout` |
+| 契约 | `GET /api/agent/data-catalog`、`GET /api/agent/schema`、`GET /api/auth/status` |
 | 总览 | `GET /api/status`、`GET /api/dashboard` |
 | 基础资料 | `GET/POST /api/accounts`、`DELETE /api/accounts/<code>`、`GET/POST /api/openings` |
 | 凭证 | `GET/POST /api/vouchers`、`GET/PUT/DELETE /api/vouchers/<vid>`、`POST /api/vouchers/<vid>/status` |
@@ -220,9 +313,35 @@ curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d 
 | Agent | `POST /api/agent/validate`、`/attachments`、`/proposals`、`/proposals/<id>/approve`、`/reject`、`/auto-post`；`GET /api/agent/precedents`、`/audit`、`/audit/verify` |
 | 导出 | `GET /api/export/<kind>[?format=xlsx\|json\|csv]`、`GET /api/export/all[?include_machine=json\|csv\|both]` |
 
-完整字段级说明见 `GET /api/agent/data-catalog`（27 个只读端点 + `returns` 字典 + `range_rule` + `reporting_policy` + `error_codes` + `policy_switches`）。
+完整字段级说明见 `GET /api/agent/data-catalog`（28 个只读端点 + `returns` 字典 + `range_rule` + `reporting_policy` + `error_codes` + `auth` + `policy_switches`）。
 
 **导出类型**：`accounts`、`openings`、`trial-balance`、`general-ledger`、`subsidiary`、`balance-sheet`、`income-statement`、`cash-flow`、`cashflow-unclassified`、`vouchers`、`voucher-forms`。其中 `balance-sheet / income-statement / cash-flow / trial-balance` 走法定表式版式；`voucher-forms` 为传统凭证纯文本（不支持 csv）。
+
+---
+
+## 运行截图
+
+以下为实际运行界面（点击图片可查看大图）：
+
+### 工作台 · 总览首页
+橙红晨报风工作台：本期账务概览、待复核队列、快捷动作、近期凭证与本期健康度。
+
+![工作台 · 总览首页](docs/screenshots/01-dashboard.png)
+
+### 记账凭证 · 传统格式录入
+按财会字〔1996〕19 号第五十一条要素录入：日期、凭证字号、摘要、会计科目、借贷金额、人民币大写合计、附单据张数与签字栏。
+
+![记账凭证 · 传统格式录入](docs/screenshots/02-voucher-form.png)
+
+### 资产负债表 · 会小企 01 表
+左右双分栏法定表式，行次与期末/年初余额，支持按导出区间出 Excel。
+
+![资产负债表 · 会小企 01 表](docs/screenshots/03-balance-sheet.png)
+
+### 系统设置 · 37 项配置与合规红线
+schema 驱动的设置表（当前值 / 来源 / 说明 / 操作），风险项与合规红线可配置并写审计链。
+
+![系统设置](docs/screenshots/04-settings.png)
 
 ---
 
@@ -236,6 +355,8 @@ curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d 
 | `books.json` / `books/` | 账套注册表 / 每账套独立 `.db` 与附件 |
 | `settings.json` | 全局配置覆盖（账套级配置在各自的库内） |
 | `books_audit.jsonl` | 账套元数据变更哈希链 |
+| `auth.json` | 凭证库（PBKDF2 密码哈希、Token SHA-256 哈希、session_secret；0600，**不入库**） |
+| `auth_initial.txt` | 首次启动生成的初始管理员密码（0600，改密后建议删除，**不入库**） |
 | `trash/` | 删除账套的回收站（不真删） |
 | `index.html` | 前端页面（服务从数据目录读取） |
 
@@ -247,7 +368,7 @@ curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d 
 
 ## 已知限制与路线图
 
-- ❗ **无登录鉴权 / 无 API Token**，不可直接暴露公网；`actor` 自填，职责分离不具备真实身份证据力。
+- 鉴权为内置签名 Session + 静态 API Token，**暂无 2FA / OAuth / 细粒度用户管理**；管理员账号权限覆盖全部账套，建议置于 HTTPS 反向代理或内网 / VPN 后；`LEDGER_AUTH_REQUIRED=false` 关闭鉴权仅限调试。
 - 无财务报表附注、无固定资产/存货/工资等辅助核算模块、无发票与税务申报直连。
 - 凭证清单硬上限 500 行，无分页与字段裁剪参数；未设置 CORS。
 - 单进程 Cheroot + SQLite，适合小微企业 / 单机自部署，不做高并发与多写者场景。
@@ -268,4 +389,4 @@ curl -X POST "$BASE/api/agent/proposals" -H 'Content-Type: application/json' -d 
 
 [MIT](LICENSE) © 2026 iso-lib
 
-欢迎 Issue 与 PR。提交代码请保持"闸门不可绕过、全量人工复核、审计链可校验"这三条底线不被削弱；涉及合规红线的改动请附明确理由与验证方式。
+欢迎 Issue 与 PR。提交代码请保持"闸门不可绕过、全量人工复核、审计链可校验、双通道鉴权不可绕过"这四条底线不被削弱；涉及合规红线或鉴权边界的改动请附明确理由与验证方式（`python3 tests/verify_auth.py` 可复跑鉴权验证）。

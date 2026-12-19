@@ -14,6 +14,9 @@ books/
 books.json
 books_audit.jsonl
 settings.json
+# 凭证与初始密码：绝不入库
+auth.json
+auth_initial.txt
 trash/
 attachments/
 ledger.db.legacy

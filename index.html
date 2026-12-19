@@ -279,6 +279,8 @@ body.rise-green .down{color:var(--danger)}
         <label class="field"><span>账套</span><select id="booksel" onchange="switchBook(this.value)"></select></label>
         <label class="field"><span>起始月</span><input type="month" id="pfrom"></label>
         <label class="field"><span>结束月</span><input type="month" id="pto"></label>
+        <span class="field" id="userbox" style="display:none"><span>用户</span><b id="who"></b></span>
+        <button class="btn sm" id="logoutbtn" style="display:none" onclick="logout()">退出</button>
       </div>
     </header>
     <main id="main"></main>
@@ -338,8 +340,13 @@ function go(k){ view=k; document.body.classList.remove('side-open'); renderNav()
 
 async function api(path, opts){
   const h = {'X-Book-Id':BOOK, ...(opts?{'Content-Type':'application/json'}:{})};
-  const r = await fetch(path, opts?{...opts,headers:h}:{headers:h});
-  return r.json();
+  const r = await fetch(path, opts?{...opts,headers:h,credentials:'same-origin'}:{headers:h,credentials:'same-origin'});
+  if(r.status===401){
+    // 会话过期/未登录：回到登录页，由服务端给出 AUTH_REQUIRED / AUTH_INVALID 提示
+    location.href='/';
+    throw new Error('AUTH_REQUIRED');
+  }
+  return r.json();  // 403 FORBIDDEN 的 error 文本由各调用方按既有逻辑展示
 }
 function errbox(msg){ const e=document.querySelector('#mask.show #errmsg')||$('#errmsg'); if(e){e.textContent=msg;e.style.display='block';} else alert(msg); }
 function table(cols, rows, cls=''){
@@ -386,7 +393,23 @@ async function switchBook(id){
   if(!r.ok) return errbox(r.error||'切换失败');
   BOOK=id; await refreshBooks(); await refreshAccounts(); await refreshSettings(); load();
 }
+async function refreshAuth(){
+  try{
+    const r = await fetch('/api/auth/status',{credentials:'same-origin'});
+    const d = (await r.json()).data||{};
+    if(d.auth_required && d.authenticated){
+      $('#userbox').style.display=''; $('#logoutbtn').style.display='';
+      $('#who').textContent = (d.name||'') + (d.role?' · '+d.role:'');
+      $('#who').style.color='var(--text)'; $('#who').style.fontWeight='600';
+    }
+  }catch(e){}
+}
+async function logout(){
+  await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin'});
+  location.href='/';
+}
 async function init(){
+  await refreshAuth();
   const m = new Date().toISOString().slice(0,7);
   $('#pfrom').value = m.slice(0,4)+'-01';
   $('#pto').value = m;

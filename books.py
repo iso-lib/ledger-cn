@@ -24,6 +24,8 @@ import threading
 
 from flask import Blueprint, has_request_context, jsonify, request, make_response
 
+import auth
+
 BASE = os.environ.get("LEDGER_BASE", "/srv/ledger")
 BOOKS_DIR = os.path.join(BASE, "books")
 REGISTRY = os.path.join(BASE, "books.json")
@@ -340,7 +342,7 @@ def api_create():
         books.append(book)
         _save(books)
         h = log("create", bid, dict(name=name, company=book["company"],
-                                    actor=str(d.get("actor") or "管理员")))
+                                    actor=auth.actor(str(d.get("actor") or "管理员"))))
     return jsonify(ok=True, data=dict(book=book, stats=stats(bid)), audit_hash=h), 201
 
 
@@ -361,7 +363,7 @@ def api_update(bid):
                 book = dict(b)
                 break
         _save(books)
-        h = log("update", bid, dict(changed=list(d.keys()), actor=str(d.get("actor") or "管理员")))
+        h = log("update", bid, dict(changed=list(d.keys()), actor=auth.actor(str(d.get("actor") or "管理员"))))
     return jsonify(ok=True, data=book, audit_hash=h)
 
 
@@ -399,7 +401,7 @@ def api_delete(bid):
         books = [b for b in list_books() if b["id"] != bid]
         _save(books)
         h = log("delete", bid, dict(force=bool(d.get("force")), trash=dest,
-                                    stats=st, actor=str(d.get("actor") or "管理员")))
+                                    stats=st, actor=auth.actor(str(d.get("actor") or "管理员"))))
     resp = make_response(jsonify(ok=True, trash=dest,
                                  next_book=DEFAULT_ID if DEFAULT_ID in ids() else books[0]["id"],
                                  audit_hash=h))

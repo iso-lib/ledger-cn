@@ -22,6 +22,7 @@ import books
 import cashflow
 import settings
 import catalog
+import auth
 
 BASE = os.environ.get("LEDGER_BASE", "/srv/ledger")
 
@@ -348,7 +349,7 @@ def create_voucher(c, p, parsed):
         "INSERT INTO vouchers(period,vdate,word,no,attachments,maker,status,"
         "created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
         (period, p["vdate"], word, no, len(p.get("attachment_sha256") or []),
-         p.get("maker") or "workbuddy", "draft", now(), now()))
+         auth.actor(p.get("maker") or "workbuddy"), "draft", now(), now()))
     vid = cur.lastrowid
     c.executemany(
         "INSERT INTO entries(voucher_id,line_no,summary,account_code,debit,credit,"
@@ -537,7 +538,7 @@ def api_proposals():
         if old:
             if old["payload_hash"] == ph:
                 d = proposal_detail(c, old["id"])
-                audit(c, p.get("maker") or "workbuddy", "replay", "proposal", old["id"],
+                audit(c, auth.actor(p.get("maker") or "workbuddy"), "replay", "proposal", old["id"],
                       dict(idempotency_key=key))
                 c.commit()
                 c.close()
@@ -562,13 +563,13 @@ def api_proposals():
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (key, ph, json.dumps(p, ensure_ascii=False), "pending",
              str(p.get("confidence") or "medium"), str(p.get("reasoning") or ""),
-             str(p.get("maker") or "workbuddy"), str(p.get("business_type") or ""),
+             str(auth.actor(p.get("maker") or "workbuddy")), str(p.get("business_type") or ""),
              str(p.get("source_type") or ""), str(p.get("source_ref") or ""),
              to_cents(st) if st not in (None, "") else None,
              json.dumps(checks, ensure_ascii=False),
              json.dumps(sorted(set(p.get("attachment_sha256") or []))), vid, now()))
         pid = cur.lastrowid
-        audit(c, p.get("maker") or "workbuddy", "submit", "proposal", pid,
+        audit(c, auth.actor(p.get("maker") or "workbuddy"), "submit", "proposal", pid,
               dict(idempotency_key=key, voucher_id=vid, confidence=p.get("confidence"),
                    checks=[x["code"] for x in checks], source_total=str(st or "")))
         c.commit()
@@ -603,7 +604,7 @@ def current_payload(p, v):
 @bp.route("/proposals/<int:pid>/approve", methods=["POST"])
 def api_approve(pid):
     body = request.get_json(force=True) or {}
-    reviewer = str(body.get("reviewer") or "").strip() or "管理员"
+    reviewer = auth.actor(str(body.get("reviewer") or "").strip() or "管理员")
     post = body.get("post", True)
     note = str(body.get("note") or "")
     c = conn()
@@ -683,7 +684,7 @@ def api_auto_post(pid):
                    "请走 /api/agent/proposals/<id>/approve 由人工批准",
                    "HUMAN_REVIEW_REQUIRED", 409)
     body = request.get_json(force=True) or {}
-    actor = str(body.get("actor") or "agent-auto")
+    actor = auth.actor(str(body.get("actor") or "agent-auto"))
     c = conn()
     p = c.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
     if not p:
@@ -715,7 +716,7 @@ def api_auto_post(pid):
 @bp.route("/proposals/<int:pid>/reject", methods=["POST"])
 def api_reject(pid):
     body = request.get_json(force=True) or {}
-    reviewer = str(body.get("reviewer") or "").strip() or "管理员"
+    reviewer = auth.actor(str(body.get("reviewer") or "").strip() or "管理员")
     reason = str(body.get("reason") or "")
     c = conn()
     p = c.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()

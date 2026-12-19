@@ -11,6 +11,7 @@ import os
 from flask import Blueprint, jsonify, request
 
 import books
+import auth
 
 BASE = os.environ.get("LEDGER_BASE", "/srv/ledger")
 FILE = os.path.join(BASE, "settings.json")
@@ -258,7 +259,7 @@ def api_put():
     bid = books.resolve_book()
     try:
         v, h, old = write(key, body.get("value"), body.get("scope"), bid,
-                          str(body.get("actor") or "管理员"))
+                          auth.actor(str(body.get("actor") or "管理员")))
     except ValueError as e:
         return jsonify(ok=False, error=str(e)), 400
     return jsonify(ok=True, data=dict(key=key, value=v, old=old, book=bid),
