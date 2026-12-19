@@ -96,8 +96,8 @@ deploy/         OpenRC 服务脚本与配置示例
 ### 方式 A：通用（venv + pip）
 
 ```bash
-git clone https://github.com/iso-lib/small-business-ledger.git
-cd small-business-ledger
+git clone https://github.com/iso-lib/ledger-cn.git
+cd ledger-cn
 
 python3 -m venv .venv
 . .venv/bin/activate
