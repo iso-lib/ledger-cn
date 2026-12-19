@@ -18,6 +18,8 @@ output_log="/var/log/ledger.log"
 error_log="/var/log/ledger.log"
 
 export LEDGER_BASE LEDGER_HOST LEDGER_PORT
+export LEDGER_AUTH_REQUIRED LEDGER_ADMIN_PASSWORD LEDGER_API_TOKENS
+export LEDGER_AGENT_SCOPES LEDGER_SESSION_HOURS LEDGER_COOKIE_SECURE
 
 start_pre() {
     for f in app.py accounts.csv index.html; do

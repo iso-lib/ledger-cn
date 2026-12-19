@@ -50,6 +50,7 @@ Token 优先于 cookie 解析，便于同时携带时明确主体；超时与签
    python3 authctl.py revoke-token agent-01
    ```
    Token 明文**只在创建时打印一次**；`status` 只列名称与 scope，不显示明文。
+   `authctl.py` 写入 `auth.json` 后，运行中的服务会在下次请求自动感知并重载凭证，**无需重启服务**（同样适用于环境变量声明式凭证的变更）。
 
 `GET /api/auth/status` 是公开自检端点，返回 `auth_required / authenticated / name / role / scopes / principal_type`，Agent 可用它确认 Token 是否生效及权限范围。
 

@@ -33,6 +33,7 @@ PBKDF_ROUNDS = 200000
 
 _lock = threading.Lock()
 _state = None
+_sig = None
 
 bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
@@ -61,7 +62,17 @@ def token_hash(tok):
     return "sha256$" + hashlib.sha256(str(tok).encode("utf-8")).hexdigest()
 
 
+def _stat_sig():
+    """auth.json 的文件签名，用于检测 authctl.py 等外部进程的凭证变更。"""
+    try:
+        s = os.stat(FILE)
+        return (s.st_mtime_ns, s.st_size)
+    except OSError:
+        return None
+
+
 def _save(st):
+    global _sig
     os.makedirs(BASE, exist_ok=True)
     tmp = FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -71,6 +82,7 @@ def _save(st):
     except OSError:
         pass
     os.replace(tmp, FILE)
+    _sig = _stat_sig()
 
 
 def _env_scopes():
@@ -84,15 +96,15 @@ def _apply_env(st):
     changed = False
     pw = os.environ.get("LEDGER_ADMIN_PASSWORD")
     if pw:
-        h = hash_password(pw)
         u = next((x for x in st["users"] if x.get("name") == "admin"), None)
         if u:
-            if u.get("hash") != h:
-                u["hash"] = h
+            # 用 verify_password 比较，避免每次 reload 都因随机 salt 重写文件
+            if not verify_password(pw, u.get("hash", "")):
+                u["hash"] = hash_password(pw)
                 changed = True
         else:
             st["users"].append(dict(name="admin", role="admin",
-                                    scopes=list(SCOPES), hash=h))
+                                    scopes=list(SCOPES), hash=hash_password(pw)))
             changed = True
     raw = os.environ.get("LEDGER_API_TOKENS")
     if raw is not None:
@@ -113,9 +125,11 @@ def _apply_env(st):
 
 
 def load(refresh=False):
-    global _state
+    """凭证状态；auth.json 被外部进程（authctl.py）改动时自动重载，无需重启服务。"""
+    global _state, _sig
     with _lock:
-        if _state is not None and not refresh:
+        sig = _stat_sig()
+        if _state is not None and not refresh and sig == _sig:
             return _state
         st = None
         if os.path.exists(FILE):
@@ -152,6 +166,7 @@ def load(refresh=False):
                 pass
             print("[auth] 已生成初始管理员密码，见 %s" % INIT_FILE, flush=True)
         _state = st
+        _sig = _stat_sig()
         return st
 
 
