@@ -1,0 +1,4 @@
+# 小企业账务系统运行时依赖（仅 2 个直接依赖，其余为标准库）
+# Alpine 可不用 pip，直接：apk add python3 py3-flask py3-cheroot py3-werkzeug py3-jinja2 sqlite-libs
+Flask>=3.0,<4
+cheroot>=10,<11

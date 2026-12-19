@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时数据（LEDGER_BASE，默认 /srv/ledger）
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+books/
+books.json
+books_audit.jsonl
+settings.json
+trash/
+attachments/
+ledger.db.legacy
+*.log
+
+# 部署期备份与临时产物
+backup_*/
+*.tar.gz
+*.zip
+_sc*/
+_check*.js
+.scp.err
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 注意：accounts.csv 与 index.html 是源码/初始数据，必须入库，不要加入忽略规则

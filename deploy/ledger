@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+# OpenRC 服务脚本：小企业账务系统
+# 安装：cp deploy/ledger /etc/init.d/ledger && chmod +x /etc/init.d/ledger
+#       cp deploy/ledger.conf /etc/conf.d/ledger && rc-update add ledger default
+
+name="ledger"
+description="小企业账务系统 (Flask + SQLite, 小企业会计准则)"
+
+: ${LEDGER_BASE:="/srv/ledger"}
+: ${LEDGER_HOST:="127.0.0.1"}
+: ${LEDGER_PORT:="8080"}
+
+command="/usr/bin/python3"
+command_args="${LEDGER_BASE}/app.py"
+command_background="yes"
+pidfile="/run/ledger.pid"
+output_log="/var/log/ledger.log"
+error_log="/var/log/ledger.log"
+
+export LEDGER_BASE LEDGER_HOST LEDGER_PORT
+
+start_pre() {
+    for f in app.py accounts.csv index.html; do
+        if [ ! -f "${LEDGER_BASE}/${f}" ]; then
+            eerror "缺少 ${LEDGER_BASE}/${f}"
+            return 1
+        fi
+    done
+}
